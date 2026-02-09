@@ -1,0 +1,274 @@
+/*
+  Student Accommodation Fire Monitor with Edge AI + BLE (M2M)
+  Board: Arduino UNO R4 WiFi
+
+  Sensors:
+    MQ-2 Gas Sensor -> A0
+    DHT11           -> D2
+
+  Outputs:
+    Green LED  -> 11
+    Yellow LED -> 10 (warning)
+    Red LED    -> 9
+    Buzzer     -> 6
+
+  Edge AI:
+    Edge Impulse binary classifier (safe / danger)
+
+  Cloud:
+    ThingSpeak upload every 15s
+
+  Status:
+    0 = Safe
+    1 = Warning
+    2 = Danger
+*/
+
+#include <WiFiS3.h>
+#include <ThingSpeak.h>
+#include <DHT.h>
+#include <ArduinoBLE.h>
+
+// Edge Impulse
+#include <Student_Fire_Monitor_inferencing.h>
+
+// Pins
+#define MQ2_PIN     A0
+#define DHTPIN      2
+#define DHTTYPE     DHT11
+
+#define GREEN_LED   11
+#define YELLOW_LED  10
+#define RED_LED     9
+#define BUZZER_PIN  6
+
+// Wifi and ThingSpeak
+//char SSID[] = "WIFINAME";
+//char PASS[] = "WIFIPASSWORD";
+
+//unsigned long CHANNEL_ID = channelid;
+//const char* WRITE_API_KEY = "apikey";
+
+// Safety Overrides
+const int GAS_HARD_DANGER = 450; // Absolute cutoff
+const float DANGER_PROB_THRESHOLD = 0.70;
+const float WARNING_PROB_THRESHOLD = 0.55;
+
+// Objects
+DHT dht(DHTPIN, DHTTYPE);
+WiFiClient client;
+
+// BLE (M2M)
+BLEService fireService("180A");  // Generic service UUID
+BLEStringCharacteristic statusChar(
+  "2A57",                        // Characteristic UUID
+  BLERead | BLENotify,
+  20
+);
+
+// Buzzer control (set via Serial prompt)
+bool buzzerEnabled = true;
+
+// Timing
+unsigned long lastInference = 0;
+unsigned long lastUpload = 0;
+
+// Feature buffer
+// Edge Impulse expects: gas, temp, humidity at 1 Hz
+static float features[EI_CLASSIFIER_DSP_INPUT_FRAME_SIZE];
+
+void setLights(bool r, bool y, bool g) {
+  digitalWrite(RED_LED, r);
+  digitalWrite(YELLOW_LED, y);
+  digitalWrite(GREEN_LED, g);
+}
+
+void ensureWiFi() {
+  if (WiFi.status() == WL_CONNECTED) return;
+
+  int tries = 0;
+  while (WiFi.begin(SSID, PASS) != WL_CONNECTED && tries < 10) {
+    delay(1000);
+    tries++;
+  }
+}
+
+void setupBLE() {
+  if (!BLE.begin()) {
+    Serial.println("Starting BLE failed!");
+    while (1);
+  }
+
+  BLE.setLocalName("FireMonitor");
+  BLE.setAdvertisedService(fireService);
+
+  fireService.addCharacteristic(statusChar);
+  BLE.addService(fireService);
+
+  statusChar.writeValue("SAFE");
+  BLE.advertise();
+
+  Serial.println("BLE advertising started (name: FireMonitor)");
+}
+
+void promptBuzzerSetting() {
+  Serial.println();
+  Serial.println("Enable buzzer? Type y/n then press Enter:");
+  Serial.println("(If no input is received within 10 seconds, buzzer defaults to ENABLED)");
+
+  unsigned long start = millis();
+  while (!Serial.available() && (millis() - start) < 10000) {
+    delay(10);
+  }
+
+  if (Serial.available()) {
+    char c = Serial.read();
+
+    // Flush the rest of the line (e.g., newline)
+    while (Serial.available()) Serial.read();
+
+    if (c == 'n' || c == 'N') {
+      buzzerEnabled = false;
+      Serial.println("Buzzer DISABLED.");
+    } else {
+      buzzerEnabled = true;
+      Serial.println("Buzzer ENABLED.");
+    }
+  } else {
+    buzzerEnabled = true;
+    Serial.println("No input received. Buzzer ENABLED by default.");
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+
+  // Wait for Serial Monitor to open
+  while (!Serial) {
+    ; 
+  }
+  delay(500);  // small delay
+
+  dht.begin();
+
+  pinMode(GREEN_LED, OUTPUT);
+  pinMode(YELLOW_LED, OUTPUT);
+  pinMode(RED_LED, OUTPUT);
+  pinMode(BUZZER_PIN, OUTPUT);
+
+  setLights(false, false, true);
+  noTone(BUZZER_PIN);
+
+  // BLE first
+  setupBLE();
+
+  // Optional user configuration via Serial
+  promptBuzzerSetting();
+
+  //ensureWiFi();
+  ThingSpeak.begin(client);
+
+  Serial.println("Edge AI Fire Monitor Started");
+}
+
+void loop() {
+  BLE.poll();  // keep BLE responsive
+
+  // Run inference every 1 second
+  if (millis() - lastInference >= 1000) {
+    lastInference = millis();
+
+    int gas = analogRead(MQ2_PIN);
+    float temp = dht.readTemperature();
+    float hum  = dht.readHumidity();
+
+    if (isnan(temp)) temp = 0;
+    if (isnan(hum))  hum  = 0;
+
+    // Shift feature buffer left
+    for (int i = 0; i < EI_CLASSIFIER_DSP_INPUT_FRAME_SIZE - 3; i++) {
+      features[i] = features[i + 3];
+    }
+
+    // Add newest sample
+    features[EI_CLASSIFIER_DSP_INPUT_FRAME_SIZE - 3] = gas;
+    features[EI_CLASSIFIER_DSP_INPUT_FRAME_SIZE - 2] = temp;
+    features[EI_CLASSIFIER_DSP_INPUT_FRAME_SIZE - 1] = hum;
+
+    // Prepare signal
+    signal_t signal;
+    signal.total_length = EI_CLASSIFIER_DSP_INPUT_FRAME_SIZE;
+    signal.get_data = [](size_t offset, size_t length, float *out) {
+      memcpy(out, features + offset, length * sizeof(float));
+      return 0;
+    };
+
+    ei_impulse_result_t result;
+    EI_IMPULSE_ERROR err = run_classifier(&signal, &result, false);
+
+    float danger_prob = 0.0;
+    float safe_prob = 0.0;
+
+    if (err == EI_IMPULSE_OK) {
+      for (size_t i = 0; i < EI_CLASSIFIER_LABEL_COUNT; i++) {
+        if (strcmp(result.classification[i].label, "danger") == 0)
+          danger_prob = result.classification[i].value;
+        if (strcmp(result.classification[i].label, "safe") == 0)
+          safe_prob = result.classification[i].value;
+      }
+    }
+
+    // Decision Logic
+    int status = 0;
+
+    if (danger_prob > DANGER_PROB_THRESHOLD || gas > GAS_HARD_DANGER) {
+      // DANGER
+      status = 2;
+      setLights(true, false, false);   // Red
+
+      if (buzzerEnabled) {
+        tone(BUZZER_PIN, 500);
+      } else {
+        noTone(BUZZER_PIN);
+      }
+
+      statusChar.writeValue("DANGER");
+    }
+    else if (danger_prob > WARNING_PROB_THRESHOLD) {
+      // WARNING
+      status = 1;
+      setLights(false, true, false);   // Yellow
+      noTone(BUZZER_PIN);
+      statusChar.writeValue("WARNING");
+    }
+    else {
+      // SAFE
+      status = 0;
+      setLights(false, false, true);   // Green
+      noTone(BUZZER_PIN);
+      statusChar.writeValue("SAFE");
+    }
+
+    // Debug output
+    Serial.print("Gas: "); Serial.print(gas);
+    Serial.print("  Temp: "); Serial.print(temp);
+    Serial.print("  Hum: "); Serial.print(hum);
+    Serial.print("  DangerProb: "); Serial.print(danger_prob, 3);
+    Serial.print("  Status: "); Serial.println(status);
+
+    // ThingSpeak upload every 15s
+    if (millis() - lastUpload >= 15000) {
+      lastUpload = millis();
+      ensureWiFi();
+
+      if (WiFi.status() == WL_CONNECTED) {
+        ThingSpeak.setField(1, gas);
+        ThingSpeak.setField(2, temp);
+        ThingSpeak.setField(3, hum);
+        ThingSpeak.setField(4, status);
+        ThingSpeak.setField(5, danger_prob);
+        ThingSpeak.writeFields(CHANNEL_ID, WRITE_API_KEY);
+      }
+    }
+  }
+}
